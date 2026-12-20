@@ -1,0 +1,30 @@
+{
+  "geode": "6.1.0",
+  "gd": {
+    "win": "2.2091"
+  },
+  "version": "v1.0.0",
+  "id": "anceps.double-click-correction",
+  "name": "Double Click Correction",
+  "developer": "Anceps",
+  "description": "Restores P1 and P2 double-clicking",
+  "tags": [
+    "gameplay",
+    "utility",
+    "offline"
+  ],
+  "settings": {
+    "enabled": {
+      "type": "bool",
+      "name": "Enabled",
+      "description": "Enable the double-click fix.",
+      "default": true
+    },
+    "debug-logging": {
+      "type": "bool",
+      "name": "Debug logging",
+      "description": "Write double-click input diagnostics to the Geode log.",
+      "default": false
+    }
+  }
+}
