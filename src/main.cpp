@@ -1,6 +1,8 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
+#include <Geode/modify/LevelEditorLayer.hpp>
 #include <Geode/binding/GJKeybindManager.hpp>
+#include <Geode/binding/UILayer.hpp>
 #include <Geode/utils/Keyboard.hpp>
 #include <algorithm>
 #include <cctype>
@@ -12,6 +14,12 @@ namespace
 {
     std::set<cocos2d::enumKeyCodes> g_p1JumpKeys;
     std::set<cocos2d::enumKeyCodes> g_p2JumpKeys;
+
+    void clearHeldJumpKeys()
+    {
+        g_p1JumpKeys.clear();
+        g_p2JumpKeys.clear();
+    }
 
     bool debugLoggingEnabled()
     {
@@ -32,11 +40,19 @@ namespace
             log::info("DoubleClickFix: {}", fmt::format(format, std::forward<Args>(args)...));
     }
 
-    void sendGameButton(PlayLayer *layer, bool down, bool isPlayer1, char const *reason)
+    void sendGameButton(GJBaseGameLayer *layer, bool down, bool isPlayer1, char const *reason)
     {
         debugLog("game-input down={} button=1 player={} reason={}",
                  down, isPlayer1 ? 1 : 2, reason);
         layer->handleButton(down, 1, isPlayer1);
+    }
+
+    GJBaseGameLayer *activeGameplayLayer()
+    {
+        auto *editorLayer = LevelEditorLayer::get();
+        if (editorLayer && editorLayer->m_uiLayer && editorLayer->m_uiLayer->m_editorPlaytest)
+            return editorLayer;
+        return PlayLayer::get();
     }
 
     bool compatInputMode(GJBaseGameLayer *layer)
@@ -46,7 +62,7 @@ namespace
         return true;
     }
 
-    bool twoPlayerMode(PlayLayer *layer)
+    bool twoPlayerMode(GJBaseGameLayer *layer)
     {
         return layer &&
                ((layer->m_levelSettings && layer->m_levelSettings->m_twoPlayerMode) ||
@@ -97,7 +113,7 @@ namespace
     }
 
     bool handlePlayerJumpKey(
-        PlayLayer *layer,
+        GJBaseGameLayer *layer,
         std::set<cocos2d::enumKeyCodes> &heldKeys,
         cocos2d::enumKeyCodes key,
         bool down,
@@ -131,7 +147,7 @@ namespace
     }
 
     bool handleSinglePlayerJumpKey(
-        PlayLayer *layer,
+        GJBaseGameLayer *layer,
         cocos2d::enumKeyCodes key,
         bool down,
         bool repeat,
@@ -180,33 +196,36 @@ namespace
             return ListenerResult::Propagate;
         }
 
-        auto *playLayer = PlayLayer::get();
-        bool compatibility = compatInputMode(playLayer);
-        bool isTwoPlayerMode = twoPlayerMode(playLayer);
-        bool levelTwoPlayerMode = playLayer && playLayer->m_level && playLayer->m_level->m_twoPlayerMode;
-        bool settingsTwoPlayerMode = playLayer && playLayer->m_levelSettings && playLayer->m_levelSettings->m_twoPlayerMode;
+        auto *gameLayer = activeGameplayLayer();
+        if (!gameLayer)
+            clearHeldJumpKeys();
+
+        bool compatibility = compatInputMode(gameLayer);
+        bool isTwoPlayerMode = twoPlayerMode(gameLayer);
+        bool levelTwoPlayerMode = gameLayer && gameLayer->m_level && gameLayer->m_level->m_twoPlayerMode;
+        bool settingsTwoPlayerMode = gameLayer && gameLayer->m_levelSettings && gameLayer->m_levelSettings->m_twoPlayerMode;
         bool p1 = false;
         bool p2 = false;
         bool jumpBind = keyIsJumpBind(input.key, p1, p2);
         bool down = input.action != KeyboardInputData::Action::Release;
         bool repeat = input.action == KeyboardInputData::Action::Repeat;
 
-        debugLog("physical-key key={} down={} repeat={} timestamp={} jumpBind={} p1={} p2={} compatibility={} dual={} twoPlayerMode={} levelTwoPlayerMode={} settingsTwoPlayerMode={} playLayerPresent={} p1Keys={} p2Keys={}",
+        debugLog("physical-key key={} down={} repeat={} timestamp={} jumpBind={} p1={} p2={} compatibility={} dual={} twoPlayerMode={} levelTwoPlayerMode={} settingsTwoPlayerMode={} gameLayerPresent={} p1Keys={} p2Keys={}",
                  static_cast<int>(input.key), down, repeat, input.timestamp, jumpBind, p1, p2,
                  compatibility,
-                 playLayer ? playLayer->m_gameState.m_isDualMode : false,
+                 gameLayer ? gameLayer->m_gameState.m_isDualMode : false,
                  isTwoPlayerMode,
                  levelTwoPlayerMode,
                  settingsTwoPlayerMode,
-                 playLayer != nullptr,
+                 gameLayer != nullptr,
                  g_p1JumpKeys.size(), g_p2JumpKeys.size());
 
         if (isTwoPlayerMode && jumpBind)
         {
             bool handledP1 = p1 && handlePlayerJumpKey(
-                                       playLayer, g_p1JumpKeys, input.key, down, repeat, true);
+                                       gameLayer, g_p1JumpKeys, input.key, down, repeat, true);
             bool handledP2 = p2 && handlePlayerJumpKey(
-                                       playLayer, g_p2JumpKeys, input.key, down, repeat, false);
+                                       gameLayer, g_p2JumpKeys, input.key, down, repeat, false);
             if (handledP1 || handledP2)
                 return ListenerResult::Stop;
             return ListenerResult::Propagate;
@@ -215,11 +234,37 @@ namespace
         if (!compatibility || !jumpBind)
             return ListenerResult::Propagate;
 
-        if (handleSinglePlayerJumpKey(playLayer, input.key, down, repeat, p1, p2))
+        if (handleSinglePlayerJumpKey(gameLayer, input.key, down, repeat, p1, p2))
             return ListenerResult::Stop;
         return ListenerResult::Propagate;
     }
 
+}
+
+namespace
+{
+    void restoreHeldJumpButtons(GJBaseGameLayer *layer)
+    {
+        if (!modEnabled() || !layer)
+            return;
+
+        if (twoPlayerMode(layer))
+        {
+            if (!g_p1JumpKeys.empty())
+                sendGameButton(layer, true, true, "restore-p1-after-reset");
+            if (!g_p2JumpKeys.empty())
+                sendGameButton(layer, true, false, "restore-p2-after-reset");
+            return;
+        }
+
+        if (!compatInputMode(layer) ||
+            (g_p1JumpKeys.empty() && g_p2JumpKeys.empty()))
+            return;
+
+        sendGameButton(layer, true, true, "restore-p1-after-reset");
+        debugLog("restored held jump after reset p1Keys={} p2Keys={}",
+                 g_p1JumpKeys.size(), g_p2JumpKeys.size());
+    }
 }
 
 $on_mod(Loaded)
@@ -238,31 +283,12 @@ class $modify(DoubleClickFixPlayLayer, PlayLayer)
     void resetLevel()
     {
         PlayLayer::resetLevel();
-        if (!modEnabled())
-            return;
-
-        if (twoPlayerMode(this))
-        {
-            if (!g_p1JumpKeys.empty())
-                sendGameButton(this, true, true, "restore-p1-after-reset");
-            if (!g_p2JumpKeys.empty())
-                sendGameButton(this, true, false, "restore-p2-after-reset");
-            return;
-        }
-
-        if (!compatInputMode(this) ||
-            (g_p1JumpKeys.empty() && g_p2JumpKeys.empty()))
-            return;
-
-        sendGameButton(this, true, true, "restore-p1-after-reset");
-        debugLog("restored held jump after reset p1Keys={} p2Keys={}",
-                 g_p1JumpKeys.size(), g_p2JumpKeys.size());
+        restoreHeldJumpButtons(this);
     }
 
     bool init(GJGameLevel *level, bool useReplay)
     {
-        g_p1JumpKeys.clear();
-        g_p2JumpKeys.clear();
+        clearHeldJumpKeys();
         bool result = PlayLayer::init(level, useReplay);
         debugLog("level loaded levelId={} levelTwoPlayerMode={} settingsTwoPlayerMode={} twoPlayerMode={} dual={} result={}",
                  level ? level->m_levelID.value() : 0,
@@ -271,5 +297,26 @@ class $modify(DoubleClickFixPlayLayer, PlayLayer)
                  twoPlayerMode(this),
                  m_gameState.m_isDualMode, result);
         return result;
+    }
+};
+
+class $modify(DoubleClickFixLevelEditorLayer, LevelEditorLayer)
+{
+    void resetLevel()
+    {
+        LevelEditorLayer::resetLevel();
+        restoreHeldJumpButtons(this);
+    }
+
+    void onPlaytest()
+    {
+        clearHeldJumpKeys();
+        LevelEditorLayer::onPlaytest();
+    }
+
+    void onStopPlaytest()
+    {
+        LevelEditorLayer::onStopPlaytest();
+        clearHeldJumpKeys();
     }
 };
