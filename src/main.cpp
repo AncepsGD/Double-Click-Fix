@@ -1,7 +1,7 @@
 #include <Geode/Geode.hpp>
-#include <Geode/modify/CCKeyboardDispatcher.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/binding/GJKeybindManager.hpp>
+#include <Geode/utils/Keyboard.hpp>
 #include <algorithm>
 #include <cctype>
 #include <set>
@@ -12,9 +12,6 @@ namespace
 {
     std::set<cocos2d::enumKeyCodes> g_p1JumpKeys;
     std::set<cocos2d::enumKeyCodes> g_p2JumpKeys;
-    std::set<cocos2d::enumKeyCodes> g_physicallyHeldP2Keys;
-    std::set<cocos2d::enumKeyCodes> g_vanillaP1JumpKeys;
-    std::set<cocos2d::enumKeyCodes> g_suppressedP1JumpReleases;
 
     bool debugLoggingEnabled()
     {
@@ -35,6 +32,13 @@ namespace
             log::info("DoubleClickFix: {}", fmt::format(format, std::forward<Args>(args)...));
     }
 
+    void sendGameButton(PlayLayer *layer, bool down, bool isPlayer1, char const *reason)
+    {
+        debugLog("game-input down={} button=1 player={} reason={}",
+                 down, isPlayer1 ? 1 : 2, reason);
+        layer->handleButton(down, 1, isPlayer1);
+    }
+
     bool compatInputMode(GJBaseGameLayer *layer)
     {
         if (!layer || layer->m_gameState.m_isDualMode)
@@ -44,7 +48,9 @@ namespace
 
     bool twoPlayerMode(PlayLayer *layer)
     {
-        return layer && layer->m_levelSettings && layer->m_levelSettings->m_twoPlayerMode;
+        return layer &&
+               ((layer->m_levelSettings && layer->m_levelSettings->m_twoPlayerMode) ||
+                (layer->m_level && layer->m_level->m_twoPlayerMode));
     }
 
     std::string lower(std::string value)
@@ -100,7 +106,7 @@ namespace
     {
         bool alreadyHeld = heldKeys.contains(key);
         if (repeat)
-            return alreadyHeld;
+            return true;
 
         if (down)
         {
@@ -110,189 +116,122 @@ namespace
             bool freshPress = !heldKeys.empty();
             heldKeys.insert(key);
             if (freshPress)
-                layer->handleButton(false, 1, isPlayer1);
-            layer->handleButton(true, 1, isPlayer1);
+                sendGameButton(layer, false, isPlayer1, "same-player-retrigger-release");
+            sendGameButton(layer, true, isPlayer1, "key-press");
             return true;
         }
 
         if (!alreadyHeld)
-            return false;
+            return true;
 
         heldKeys.erase(key);
         if (heldKeys.empty())
-            layer->handleButton(false, 1, isPlayer1);
+            sendGameButton(layer, false, isPlayer1, "last-key-release");
         return true;
     }
 
-}
+    bool handleSinglePlayerJumpKey(
+        PlayLayer *layer,
+        cocos2d::enumKeyCodes key,
+        bool down,
+        bool repeat,
+        bool p1,
+        bool p2)
+    {
+        bool heldByP1 = g_p1JumpKeys.contains(key);
+        bool heldByP2 = g_p2JumpKeys.contains(key);
+        if (repeat)
+            return true;
 
-class $modify(DoubleClickFixKeyboard, cocos2d::CCKeyboardDispatcher)
-{
-    bool dispatchKeyboardMSG(cocos2d::enumKeyCodes key, bool down, bool repeat, double timestamp)
+        if (down)
+        {
+            if (heldByP1 || heldByP2)
+                return true;
+
+            bool samePlayerKeyHeld =
+                (p1 && !g_p1JumpKeys.empty()) || (p2 && !g_p2JumpKeys.empty());
+            if (p1)
+                g_p1JumpKeys.insert(key);
+            if (p2)
+                g_p2JumpKeys.insert(key);
+
+            if (samePlayerKeyHeld)
+                sendGameButton(layer, false, true, "same-player-retrigger-release");
+            sendGameButton(layer, true, true, "key-press");
+            return true;
+        }
+
+        if (!heldByP1 && !heldByP2)
+            return true;
+
+        g_p1JumpKeys.erase(key);
+        g_p2JumpKeys.erase(key);
+        if (g_p1JumpKeys.empty() && g_p2JumpKeys.empty())
+            sendGameButton(layer, false, true, "last-key-release");
+        return true;
+    }
+
+    ListenerResult handleKeyboardInput(KeyboardInputData &input)
     {
         if (!modEnabled())
         {
             g_p1JumpKeys.clear();
             g_p2JumpKeys.clear();
-            g_physicallyHeldP2Keys.clear();
-            g_vanillaP1JumpKeys.clear();
-            g_suppressedP1JumpReleases.clear();
-            return cocos2d::CCKeyboardDispatcher::dispatchKeyboardMSG(key, down, repeat, timestamp);
+            return ListenerResult::Propagate;
         }
 
         auto *playLayer = PlayLayer::get();
         bool compatibility = compatInputMode(playLayer);
         bool isTwoPlayerMode = twoPlayerMode(playLayer);
+        bool levelTwoPlayerMode = playLayer && playLayer->m_level && playLayer->m_level->m_twoPlayerMode;
+        bool settingsTwoPlayerMode = playLayer && playLayer->m_levelSettings && playLayer->m_levelSettings->m_twoPlayerMode;
         bool p1 = false;
         bool p2 = false;
-        bool jumpBind = keyIsJumpBind(key, p1, p2);
+        bool jumpBind = keyIsJumpBind(input.key, p1, p2);
+        bool down = input.action != KeyboardInputData::Action::Release;
+        bool repeat = input.action == KeyboardInputData::Action::Repeat;
 
-        debugLog("keyboard key={} down={} repeat={} timestamp={} jumpBind={} p1={} p2={} compatibility={} dual={} twoPlayerMode={} p1Keys={} p2Keys={}",
-                 static_cast<int>(key), down, repeat, timestamp, jumpBind, p1, p2,
+        debugLog("physical-key key={} down={} repeat={} timestamp={} jumpBind={} p1={} p2={} compatibility={} dual={} twoPlayerMode={} levelTwoPlayerMode={} settingsTwoPlayerMode={} playLayerPresent={} p1Keys={} p2Keys={}",
+                 static_cast<int>(input.key), down, repeat, input.timestamp, jumpBind, p1, p2,
                  compatibility,
                  playLayer ? playLayer->m_gameState.m_isDualMode : false,
                  isTwoPlayerMode,
+                 levelTwoPlayerMode,
+                 settingsTwoPlayerMode,
+                 playLayer != nullptr,
                  g_p1JumpKeys.size(), g_p2JumpKeys.size());
 
         if (isTwoPlayerMode && jumpBind)
         {
             bool handledP1 = p1 && handlePlayerJumpKey(
-                                       playLayer, g_p1JumpKeys, key, down, repeat, true);
+                                       playLayer, g_p1JumpKeys, input.key, down, repeat, true);
             bool handledP2 = p2 && handlePlayerJumpKey(
-                                       playLayer, g_p2JumpKeys, key, down, repeat, false);
+                                       playLayer, g_p2JumpKeys, input.key, down, repeat, false);
             if (handledP1 || handledP2)
-                return true;
-            return cocos2d::CCKeyboardDispatcher::dispatchKeyboardMSG(key, down, repeat, timestamp);
-        }
-
-        if (compatibility && jumpBind && p1 && g_suppressedP1JumpReleases.contains(key))
-        {
-            if (!down)
-                g_suppressedP1JumpReleases.erase(key);
-            return true;
+                return ListenerResult::Stop;
+            return ListenerResult::Propagate;
         }
 
         if (!compatibility || !jumpBind)
-            return cocos2d::CCKeyboardDispatcher::dispatchKeyboardMSG(key, down, repeat, timestamp);
+            return ListenerResult::Propagate;
 
-        bool containsP1 = g_p1JumpKeys.contains(key);
-        bool containsP2 = g_p2JumpKeys.contains(key);
-        if (repeat)
-        {
-            if ((p1 && containsP1) || (p2 && containsP2))
-                return true;
-            return cocos2d::CCKeyboardDispatcher::dispatchKeyboardMSG(key, down, repeat, timestamp);
-        }
-
-        if (p2)
-        {
-            if (down)
-            {
-                g_physicallyHeldP2Keys.insert(key);
-                if (containsP2)
-                    return true;
-
-                if (!g_p1JumpKeys.empty() || !g_vanillaP1JumpKeys.empty())
-                {
-                    if (!g_p1JumpKeys.empty())
-                    {
-                        g_suppressedP1JumpReleases.insert(g_p1JumpKeys.begin(), g_p1JumpKeys.end());
-                        g_p1JumpKeys.clear();
-                        playLayer->handleButton(false, 1, true);
-                    }
-                    debugLog("P1+P2 vanilla key={} down=true heldP2={}",
-                             static_cast<int>(key), g_physicallyHeldP2Keys.size());
-                    return cocos2d::CCKeyboardDispatcher::dispatchKeyboardMSG(key, down, repeat, timestamp);
-                }
-
-                bool freshP2Press = !g_p2JumpKeys.empty();
-                g_p2JumpKeys.insert(key);
-                if (freshP2Press)
-                {
-                    playLayer->handleButton(false, 1, true);
-                    playLayer->handleButton(true, 1, true);
-                }
-                else
-                {
-                    playLayer->handleButton(true, 1, true);
-                }
-                debugLog("P2 direct jump key={} down=true p2Keys={}",
-                         static_cast<int>(key), g_p2JumpKeys.size());
-                return true;
-            }
-            else
-            {
-                g_physicallyHeldP2Keys.erase(key);
-                if (containsP2)
-                {
-                    g_p2JumpKeys.erase(key);
-                    if (g_p2JumpKeys.empty())
-                        playLayer->handleButton(false, 1, true);
-                    debugLog("P2 direct jump key={} down=false p2Keys={}",
-                             static_cast<int>(key), g_p2JumpKeys.size());
-                    return true;
-                }
-            }
-
-            return cocos2d::CCKeyboardDispatcher::dispatchKeyboardMSG(key, down, repeat, timestamp);
-        }
-
-        if (p1 && g_vanillaP1JumpKeys.contains(key))
-        {
-            if (!down)
-                g_vanillaP1JumpKeys.erase(key);
-            return cocos2d::CCKeyboardDispatcher::dispatchKeyboardMSG(key, down, repeat, timestamp);
-        }
-
-        if (p1 && !g_physicallyHeldP2Keys.empty())
-        {
-            if (down)
-                g_vanillaP1JumpKeys.insert(key);
-            debugLog(
-                "P1+P2 vanilla key={} down={} heldP2={}",
-                static_cast<int>(key), down, g_physicallyHeldP2Keys.size());
-            return cocos2d::CCKeyboardDispatcher::dispatchKeyboardMSG(key, down, repeat, timestamp);
-        }
-
-        if (down && containsP1)
-            return true;
-        if (!down && !containsP1)
-            return true;
-
-        if (down)
-        {
-            if (p1)
-            {
-                bool freshP1Press = !g_p1JumpKeys.empty();
-                g_p1JumpKeys.insert(key);
-                if (freshP1Press)
-                {
-                    playLayer->handleButton(false, 1, true);
-                    playLayer->handleButton(true, 1, true);
-                }
-                else
-                {
-                    playLayer->handleButton(true, 1, true);
-                }
-            }
-        }
-        else
-        {
-            if (containsP1)
-            {
-                g_p1JumpKeys.erase(key);
-                if (g_p1JumpKeys.empty())
-                    playLayer->handleButton(false, 1, true);
-            }
-        }
-
-        debugLog(
-            "P1 direct jump key={} down={} p1Keys={}",
-            static_cast<int>(key), down,
-            g_p1JumpKeys.size());
-        return true;
+        if (handleSinglePlayerJumpKey(playLayer, input.key, down, repeat, p1, p2))
+            return ListenerResult::Stop;
+        return ListenerResult::Propagate;
     }
-};
+
+}
+
+$on_mod(Loaded)
+{
+    KeyboardInputEvent().listen(
+                            [](KeyboardInputData &input)
+                            {
+                                return handleKeyboardInput(input);
+                            },
+                            -1000000)
+        .leak();
+}
 
 class $modify(DoubleClickFixPlayLayer, PlayLayer)
 {
@@ -305,9 +244,9 @@ class $modify(DoubleClickFixPlayLayer, PlayLayer)
         if (twoPlayerMode(this))
         {
             if (!g_p1JumpKeys.empty())
-                handleButton(true, 1, true);
+                sendGameButton(this, true, true, "restore-p1-after-reset");
             if (!g_p2JumpKeys.empty())
-                handleButton(true, 1, false);
+                sendGameButton(this, true, false, "restore-p2-after-reset");
             return;
         }
 
@@ -315,7 +254,7 @@ class $modify(DoubleClickFixPlayLayer, PlayLayer)
             (g_p1JumpKeys.empty() && g_p2JumpKeys.empty()))
             return;
 
-        handleButton(true, 1, true);
+        sendGameButton(this, true, true, "restore-p1-after-reset");
         debugLog("restored held jump after reset p1Keys={} p2Keys={}",
                  g_p1JumpKeys.size(), g_p2JumpKeys.size());
     }
@@ -324,13 +263,12 @@ class $modify(DoubleClickFixPlayLayer, PlayLayer)
     {
         g_p1JumpKeys.clear();
         g_p2JumpKeys.clear();
-        g_physicallyHeldP2Keys.clear();
-        g_vanillaP1JumpKeys.clear();
-        g_suppressedP1JumpReleases.clear();
         bool result = PlayLayer::init(level, useReplay);
-        debugLog("level loaded levelId={} twoPlayerMode={} dual={} result={}",
+        debugLog("level loaded levelId={} levelTwoPlayerMode={} settingsTwoPlayerMode={} twoPlayerMode={} dual={} result={}",
                  level ? level->m_levelID.value() : 0,
+                 level ? level->m_twoPlayerMode : false,
                  m_levelSettings ? m_levelSettings->m_twoPlayerMode : false,
+                 twoPlayerMode(this),
                  m_gameState.m_isDualMode, result);
         return result;
     }
